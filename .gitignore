@@ -1,0 +1,15 @@
+# Built executable and Go test artifacts
+/loupe
+/*.test
+/*.out
+/coverage.out
+
+# Downloaded model files
+/gpt2/
+*.safetensors
+
+# Generated visualization
+/lens.html
+
+# macOS metadata
+.DS_Store
