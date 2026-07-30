@@ -141,12 +141,21 @@ func main() {
 	showTokens := flag.Bool("tokens", false, "print the tokenization before the readout")
 	gridMode := flag.Bool("grid", false, "render a layers x positions heatmap in the terminal")
 	htmlOut := flag.String("html", "", "write an interactive heatmap to this HTML file")
+	neuronAttrib := flag.Int("neuron-attrib", -1, "rank this block's MLP neurons by their pull on -target")
+	target := flag.String("target", "", "single token to attribute (used with -neuron-attrib)")
+	clampSpec := flag.String("clamp", "", "pin a neuron: layer:neuron:value, or layer:neuron to sweep")
+	actSpec := flag.String("act", "", "print a neuron's activation at every position: layer:neuron")
+	scanSpec := flag.String("scan", "", "find what activates a neuron: layer:neuron (needs -corpus)")
+	corpus := flag.String("corpus", "", "text file to scan with -scan")
+	scanWindow := flag.Int("scan-window", 64, "tokens per window when scanning")
+	scanTop := flag.Int("scan-top", 20, "contexts to show when scanning")
+	scanMax := flag.Int("scan-max", 0, "cap on windows scanned (0 = no cap)")
 	flag.Parse()
 
 	if *noColor || os.Getenv("NO_COLOR") != "" {
 		useColor = false
 	}
-	if *prompt == "" {
+	if *prompt == "" && *scanSpec == "" {
 		fmt.Fprintln(os.Stderr, "loupe: -prompt is required")
 		flag.Usage()
 		os.Exit(2)
@@ -167,6 +176,22 @@ func main() {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loupe:", err)
 		os.Exit(1)
+	}
+
+	// Corpus scan needs no prompt: it asks what a neuron responds to, not what
+	// it does to one particular sentence.
+	if *scanSpec != "" {
+		l, n, _, _, err := parseClampSpec(*scanSpec)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "loupe: -scan:", err)
+			os.Exit(2)
+		}
+		if *corpus == "" {
+			fmt.Fprintln(os.Stderr, "loupe: -scan needs -corpus")
+			os.Exit(2)
+		}
+		runNeuronScan(model, tok, *corpus, l, n, *scanWindow, *scanTop, *scanMax)
+		return
 	}
 
 	ids := tok.Encode(*prompt)
@@ -198,6 +223,43 @@ func main() {
 
 	fmt.Fprintf(os.Stderr, "loupe: %d layers, %d heads, d_model %d; running %d tokens ...\n",
 		model.NLayer, model.NHead, model.NEmbd, len(ids))
+
+	if *neuronAttrib >= 0 {
+		if *target == "" {
+			fmt.Fprintln(os.Stderr, "loupe: -neuron-attrib needs -target")
+			os.Exit(2)
+		}
+		if *neuronAttrib >= model.NLayer {
+			fmt.Fprintf(os.Stderr, "loupe: -neuron-attrib out of range [0,%d)\n", model.NLayer)
+			os.Exit(2)
+		}
+		runNeuronAttrib(model, tok, ids, *neuronAttrib, *target, 10)
+		return
+	}
+
+	if *actSpec != "" {
+		l, n, _, _, err := parseClampSpec(*actSpec)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "loupe: -act:", err)
+			os.Exit(2)
+		}
+		runNeuronAct(model, tok, ids, l, n)
+		return
+	}
+
+	if *clampSpec != "" {
+		l, n, v, hasVal, err := parseClampSpec(*clampSpec)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "loupe: -clamp:", err)
+			os.Exit(2)
+		}
+		vals := []float32{v}
+		if !hasVal {
+			vals = []float32{-40, -20, -10, 0, 10, 20, 40}
+		}
+		runClampSweep(model, tok, ids, l, n, vals, *k)
+		return
+	}
 	states, err := model.Forward(ids, Ablation{Attn: attnSet, MLP: mlpSet})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "loupe:", err)

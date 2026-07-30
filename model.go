@@ -142,9 +142,30 @@ func softmaxInPlace(x []float32) {
 }
 
 // Ablation lists block indices whose attention or MLP outputs are zeroed.
+//
+// It also carries the two neuron-level affordances used by neuron.go: pinning
+// an individual MLP neuron to a fixed value, and capturing a layer's MLP
+// hidden activations on the way past.
 type Ablation struct {
 	Attn map[int]bool
 	MLP  map[int]bool
+
+	// Clamp pins one MLP neuron to a fixed post-GELU value. Key is
+	// [layer, neuron index]; the write to the residual stream then happens
+	// with that value substituted in.
+	Clamp map[[2]int]float32
+
+	// Trace, if non-nil, captures MLP hidden activations and can cut the
+	// forward pass short once the layer of interest has run.
+	Trace *Trace
+}
+
+// Trace captures the post-GELU MLP hidden vector of one layer at every
+// position, and optionally stops the forward pass early.
+type Trace struct {
+	Layer     int         // which block's MLP hidden state to capture
+	StopAfter int         // if > 0, run only this many blocks
+	Hidden    [][]float32 // filled in by Forward: [position][d_mlp]
 }
 
 // Forward runs the model over token ids and returns the residual stream
@@ -235,6 +256,18 @@ func (m *Model) Forward(ids []int, ab Ablation) ([][][]float32, error) {
 				for i := range hidden {
 					hidden[i] = geluNew(hidden[i])
 				}
+				// Neuron surgery: pin individual neurons before they get to
+				// write anything to the residual stream.
+				for key, v := range ab.Clamp {
+					if key[0] == l {
+						hidden[key[1]] = v
+					}
+				}
+				if ab.Trace != nil && ab.Trace.Layer == l {
+					snap := make([]float32, len(hidden))
+					copy(snap, hidden)
+					ab.Trace.Hidden = append(ab.Trace.Hidden, snap)
+				}
 				out := linear(hidden, mpW, mpB)
 				for i := 0; i < m.NEmbd; i++ {
 					x[p][i] += out[i]
@@ -243,6 +276,10 @@ func (m *Model) Forward(ids []int, ab Ablation) ([][][]float32, error) {
 		}
 
 		states = append(states, copyState(x))
+
+		if ab.Trace != nil && ab.Trace.StopAfter > 0 && l+1 >= ab.Trace.StopAfter {
+			break
+		}
 	}
 	return states, nil
 }
